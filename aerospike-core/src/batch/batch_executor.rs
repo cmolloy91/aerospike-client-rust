@@ -80,7 +80,7 @@ impl BatchExecutor {
         all_results.sort_by_key(|(_, i)| *i);
         Ok(all_results
             .into_iter()
-            .map(|(b, _)| b.batch_record())
+            .map(|(b, _)| b.into_batch_record())
             .collect())
     }
 
