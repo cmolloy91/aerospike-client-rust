@@ -139,6 +139,11 @@ impl Queue {
     /// Puts the connection back into the queue.
     /// Putting back a connection in the queue does not reserve capacity.
     /// You should reserve capacity before putting back the connection in the queue.
+    ///
+    /// If the queue declines to store it — not [`ConnectionState::Ready`], or
+    /// already at capacity — the connection is dropped and its reservation is
+    /// released here, since every caller reaches this with a slot already held
+    /// for the connection it is handing over.
     pub fn put_back(&self, conn: Connection) {
         let mut connections = self
             .0
@@ -147,8 +152,12 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if conn.state == ConnectionState::Ready && connections.len() < self.0.capacity {
             connections.push_back(conn);
+            return;
         }
-        // otherwise let it drop
+        // Otherwise let it drop, and give the slot back. Release after the
+        // guard goes out of scope to keep the two locks from nesting.
+        drop(connections);
+        self.reduce_capacity();
     }
 
     /// Removes all the connections from the queue.
@@ -494,12 +503,40 @@ mod tests {
 
         // The one queued connection is now idle, so `get` discards it and
         // reports the queue as empty.
-        assert_eq!(q.get().is_err(), true);
+        assert!(q.get().is_err());
         assert_eq!(q.num_conns(), 0);
         // Without the release this stays at 1, and a capacity-1 queue can never
         // open another connection for the rest of the pool's life.
         assert_eq!(q.reserved(), 0);
-        assert_eq!(q.reserve_capacity(), true);
+        assert!(q.reserve_capacity());
+    }
+
+    /// `Node::put_connection` takes the connection out of its
+    /// `PooledConnection` and hands it straight to `put_back`, so the Drop that
+    /// would have released capacity sees `None`. `put_back` refuses a connection
+    /// that is not Ready, which leaves it as the only place that can give the
+    /// slot back.
+    #[aerospike_macro::test]
+    async fn connection_declined_by_put_back_releases_its_slot() {
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy::default();
+
+        let q = Queue::with_capacity(1, host.clone(), policy.clone());
+        let c = Connection::new(&host, &policy, None)
+            .await
+            .expect("creating dummy connection failed");
+        put_back_with_reserve!(q, c);
+        assert_eq!(q.reserved(), 1);
+
+        let mut pconn = q.get().expect("the queued connection");
+        pconn.invalidate();
+        let conn = pconn.conn.take().expect("the invalidated connection");
+        q.put_back(conn);
+
+        assert_eq!(q.num_conns(), 0);
+        // Without the release this stays at 1 with nothing in the queue.
+        assert_eq!(q.reserved(), 0);
+        assert!(q.reserve_capacity());
     }
 
     #[aerospike_macro::test]
