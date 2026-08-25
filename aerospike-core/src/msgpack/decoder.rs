@@ -104,15 +104,36 @@ fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
     }
 
     match order {
-        MapOrder::Unordered => {
-            let mut map: HashMap<Value, Value> = HashMap::with_capacity(count);
+        // Unordered maps decode to `KeyValueList`, NOT `Value::HashMap`.
+        //
+        // Building a `HashMap<Value, Value>` here charged a SipHash-1-3 pass over
+        // every key plus a hashbrown table to allocate, probe and later tear down
+        // bucket-by-bucket — for a value the client can only ever iterate. Nothing
+        // in this crate looks the result up by key: `unpack_value_map` is reached
+        // solely from `bytes_to_particle`, i.e. decoding a server response, and
+        // `Value::write_to`/`estimate_size` already refuse to send a
+        // `KeyValueList` back ("the library never passes ordered maps to the
+        // server"), so a decoded map was never re-encodable anyway. A
+        // `Vec<(Value, Value)>` is one allocation, needs no hashing, and drops as
+        // a contiguous slice.
+        //
+        // Duplicate keys cannot appear — the wire form is a map — so losing the
+        // implicit dedupe a `HashMap` provided costs nothing.
+        //
+        // The empty-bin case in `unpack_value_map` still yields an empty
+        // `Value::HashMap`; that asymmetry predates this change (a
+        // `KeyValueOrdered` map has always decoded to `KeyValueList`), so any
+        // consumer matching on map shape already had to accept more than one
+        // variant.
+        MapOrder::Unordered | MapOrder::KeyValueOrdered => {
+            let mut list: Vec<(Value, Value)> = Vec::with_capacity(count);
             for _ in 0..count {
                 let key = unpack_value(buf)?;
                 let val = unpack_value(buf)?;
-                map.insert(key, val);
+                list.push((key, val));
             }
 
-            Ok(Value::from(map))
+            Ok(Value::KeyValueList(list))
         }
         MapOrder::KeyOrdered => {
             let mut map: BTreeMap<Value, Value> = BTreeMap::new();
@@ -123,16 +144,6 @@ fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
             }
 
             Ok(Value::OrderedMap(map))
-        }
-        MapOrder::KeyValueOrdered => {
-            let mut list: Vec<(Value, Value)> = Vec::with_capacity(count);
-            for _ in 0..count {
-                let key = unpack_value(buf)?;
-                let val = unpack_value(buf)?;
-                list.push((key, val));
-            }
-
-            Ok(Value::KeyValueList(list))
         }
     }
 }
@@ -261,4 +272,37 @@ fn unpack_value(buf: &mut Buffer) -> Result<Value> {
 
 const fn is_ext(byte: u8) -> bool {
     matches!(byte, 0xc7 | 0xc8 | 0xc9 | 0xd4 | 0xd5 | 0xd6 | 0xd7 | 0xd8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An unordered map decodes to `Value::KeyValueList`, preserving every pair.
+    ///
+    /// This is the contract a consumer relies on: the pairs are all present and
+    /// in wire order, and no `HashMap` is built to get them. If this arm ever
+    /// reverts to `Value::HashMap`, callers matching only on `KeyValueList`
+    /// silently see an absent map rather than an error.
+    #[test]
+    fn unordered_map_decodes_to_key_value_list() {
+        // msgpack fixmap of 2 entries: {1: 10, 2: 20}. All positive fixints, so
+        // no extension header — `unpack_map` takes the `Unordered` arm.
+        let mut buf = Buffer {
+            data_buffer: vec![0x82, 0x01, 0x0a, 0x02, 0x14],
+            data_offset: 0,
+            reclaim_threshold: 0,
+        };
+
+        match unpack_value_map(&mut buf).unwrap() {
+            Value::KeyValueList(pairs) => assert_eq!(
+                pairs,
+                vec![
+                    (Value::Int(1), Value::Int(10)),
+                    (Value::Int(2), Value::Int(20)),
+                ]
+            ),
+            other => panic!("expected KeyValueList, got {:?}", other),
+        }
+    }
 }

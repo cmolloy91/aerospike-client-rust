@@ -154,8 +154,13 @@ pub enum MapReturnType {
 
     /// Return key/value items. The possible return types are:
     ///
-    /// * `Value::HashMap`: Returned for unordered maps
-    /// * `Value::KeyValueList`: Returned for range results where range order needs to be preserved.
+    /// * `Value::KeyValueList`: Returned for unordered maps and for range results.
+    /// * `Value::OrderedMap`: Returned for key-ordered maps.
+    ///
+    /// Note that an unordered map decodes to `Value::KeyValueList`, not
+    /// `Value::HashMap` — see `msgpack::decoder::unpack_map`. A decoded map is
+    /// only ever iterated, and this crate refuses to send a `KeyValueList` back
+    /// to the server, so no `HashMap` is built for it.
     KeyValue = 8,
 
     /// Returns true if count > 0.
