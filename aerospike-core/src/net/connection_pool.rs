@@ -69,10 +69,17 @@ impl Queue {
         false
     }
 
-    /// Decreases the reserved value by one, opening up capacity for more connections.
-    #[cfg(test)]
-    fn reserved(&self) -> usize {
-        let reserved = self.0.reserved.lock().unwrap_or_else(|e| e.into_inner());
+    /// Total connections this queue owns, counting the ones currently out on
+    /// loan as well as those sitting in it. Reaching `capacity` is what makes
+    /// [`reserve_capacity`](Self::reserve_capacity) start refusing, so this is
+    /// the number to watch to tell a pool that is merely busy from one that can
+    /// no longer grow.
+    pub fn reserved_count(&self) -> usize {
+        let reserved = self
+            .0
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *reserved
     }
 
@@ -306,6 +313,13 @@ impl ConnectionPool {
         sum
     }
 
+    /// Sum of every queue's [`Queue::reserved_count`] — all the connections this
+    /// pool owns, queued or on loan. Compare against `max_conns_per_node` to see
+    /// how much room the pool has left to grow; equality means it has none.
+    pub fn reserved_count(&self) -> usize {
+        self.queues.iter().map(Queue::reserved_count).sum()
+    }
+
     /// If a connection was dropped in a state that was not [`ConnectionState::Ready`],
     /// this method will try to recover the connection by parsing the rest of the data
     /// and returning the connection to a valid state.
@@ -422,28 +436,28 @@ mod tests {
 
         let q = Queue::with_capacity(3, host.clone(), policy.clone());
         assert_eq!(q.num_conns(), 0);
-        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserved_count(), 0);
         assert_eq!(q.get().is_err(), true);
 
         let c = Connection::new(&host, &policy, None)
             .await
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
-        assert_eq!(q.reserved(), 1);
+        assert_eq!(q.reserved_count(), 1);
         assert_eq!(q.num_conns(), 1);
 
         let c = Connection::new(&host, &policy, None)
             .await
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
-        assert_eq!(q.reserved(), 2);
+        assert_eq!(q.reserved_count(), 2);
         assert_eq!(q.num_conns(), 2);
 
         let c = Connection::new(&host, &policy, None)
             .await
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
-        assert_eq!(q.reserved(), 3);
+        assert_eq!(q.reserved_count(), 3);
         assert_eq!(q.num_conns(), 3);
 
         let c = Connection::new(&host, &policy, None)
@@ -451,7 +465,7 @@ mod tests {
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
         assert_eq!(q.num_conns(), 3);
-        assert_eq!(q.reserved(), 3);
+        assert_eq!(q.reserved_count(), 3);
         assert_eq!(q.reserve_capacity(), false);
 
         // drain the queue =====================================
@@ -459,24 +473,24 @@ mod tests {
         // remove and drop; the connection goes back into
         // the queue automatically, because it is in ready state.
         assert_eq!(q.get().is_err(), false);
-        assert_eq!(q.reserved(), 3);
+        assert_eq!(q.reserved_count(), 3);
         assert_eq!(q.num_conns(), 3);
 
         assert_eq!(get_and_invalidate!(q).is_err(), false);
-        assert_eq!(q.reserved(), 2);
+        assert_eq!(q.reserved_count(), 2);
         assert_eq!(q.num_conns(), 2);
 
         assert_eq!(get_and_invalidate!(q).is_err(), false);
         assert_eq!(q.num_conns(), 1);
-        assert_eq!(q.reserved(), 1);
+        assert_eq!(q.reserved_count(), 1);
 
         assert_eq!(get_and_invalidate!(q).is_err(), false);
         assert_eq!(q.num_conns(), 0);
-        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserved_count(), 0);
 
         assert_eq!(get_and_invalidate!(q).is_err(), true);
         assert_eq!(q.num_conns(), 0);
-        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserved_count(), 0);
     }
 
     /// A connection reaped for being idle has to give its slot back by hand:
@@ -495,7 +509,7 @@ mod tests {
             .await
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
-        assert_eq!(q.reserved(), 1);
+        assert_eq!(q.reserved_count(), 1);
 
         // Blocking sleep rather than the runtime's: this test is runtime-generic
         // and only needs wall-clock time to pass for `is_idle`.
@@ -507,7 +521,7 @@ mod tests {
         assert_eq!(q.num_conns(), 0);
         // Without the release this stays at 1, and a capacity-1 queue can never
         // open another connection for the rest of the pool's life.
-        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserved_count(), 0);
         assert!(q.reserve_capacity());
     }
 
@@ -526,7 +540,7 @@ mod tests {
             .await
             .expect("creating dummy connection failed");
         put_back_with_reserve!(q, c);
-        assert_eq!(q.reserved(), 1);
+        assert_eq!(q.reserved_count(), 1);
 
         let mut pconn = q.get().expect("the queued connection");
         pconn.invalidate();
@@ -535,7 +549,7 @@ mod tests {
 
         assert_eq!(q.num_conns(), 0);
         // Without the release this stays at 1 with nothing in the queue.
-        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserved_count(), 0);
         assert!(q.reserve_capacity());
     }
 
@@ -564,11 +578,11 @@ mod tests {
 
         assert_eq!(pool_get_and_invalidate!(p, 0).is_err(), false);
         assert_eq!(p.num_conns(), 1);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
 
         assert_eq!(pool_get_and_invalidate!(p, 0).is_err(), false);
         assert_eq!(p.num_conns(), 0);
-        assert_eq!(p.queues[0].reserved(), 0);
+        assert_eq!(p.queues[0].reserved_count(), 0);
     }
 
     #[aerospike_macro::test]
@@ -586,84 +600,84 @@ mod tests {
 
         assert_eq!(get_or_make!(p, 0).is_err(), false);
         assert_eq!(p.num_conns(), 1);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 0);
+        assert_eq!(p.queues[1].reserved_count(), 0);
         assert_eq!(p.queues[1].num_conns(), 0);
 
         // connection was returned to the pool after the above.
         // so the number of connections in the pool is still 1.
         assert_eq!(get_or_make!(p, 1).is_err(), false);
         assert_eq!(p.num_conns(), 1);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 0);
+        assert_eq!(p.queues[1].reserved_count(), 0);
         assert_eq!(p.queues[1].num_conns(), 0);
 
         assert_eq!(p.make_conn(1).await.is_err(), false);
         assert_eq!(p.num_conns(), 2);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         assert_eq!(p.get(0).is_err(), false);
         assert_eq!(p.num_conns(), 2);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         assert_eq!(pool_get_and_invalidate!(p, 0).is_err(), false);
         assert_eq!(p.num_conns(), 1);
-        assert_eq!(p.queues[0].reserved(), 0);
+        assert_eq!(p.queues[0].reserved_count(), 0);
         assert_eq!(p.queues[0].num_conns(), 0);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         assert_eq!(pool_get_and_invalidate!(p, 0).is_err(), false);
         assert_eq!(p.num_conns(), 0);
-        assert_eq!(p.queues[0].reserved(), 0);
+        assert_eq!(p.queues[0].reserved_count(), 0);
         assert_eq!(p.queues[0].num_conns(), 0);
-        assert_eq!(p.queues[1].reserved(), 0);
+        assert_eq!(p.queues[1].reserved_count(), 0);
         assert_eq!(p.queues[1].num_conns(), 0);
 
         assert_eq!(pool_get_and_invalidate!(p, 0).is_err(), true);
         assert_eq!(p.num_conns(), 0);
-        assert_eq!(p.queues[0].reserved(), 0);
+        assert_eq!(p.queues[0].reserved_count(), 0);
         assert_eq!(p.queues[0].num_conns(), 0);
-        assert_eq!(p.queues[1].reserved(), 0);
+        assert_eq!(p.queues[1].reserved_count(), 0);
         assert_eq!(p.queues[1].num_conns(), 0);
 
         // test for capacity planning
 
         assert_eq!(p.make_conn(1).await.is_err(), false);
         assert_eq!(p.num_conns(), 1);
-        assert_eq!(p.queues[0].reserved(), 0);
+        assert_eq!(p.queues[0].reserved_count(), 0);
         assert_eq!(p.queues[0].num_conns(), 0);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         assert_eq!(p.make_conn(1).await.is_err(), false);
         assert_eq!(p.num_conns(), 2);
-        assert_eq!(p.queues[0].reserved(), 1);
+        assert_eq!(p.queues[0].reserved_count(), 1);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         assert_eq!(p.make_conn(1).await.is_err(), false);
         assert_eq!(p.num_conns(), 3);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 2);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         // can't make more, all queues are full
         assert_eq!(p.make_conn(1).await.is_err(), true);
         assert_eq!(p.num_conns(), 3);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 2);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         // can't make more, all queues are full
@@ -672,17 +686,17 @@ mod tests {
         assert_eq!(p.make_conn(1).await.is_err(), true);
         // but there is one connection in flight
         assert_eq!(p.num_conns(), 2);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 1);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
         c.reset_state();
         // c should go back to the pool
         drop(c);
         assert_eq!(p.num_conns(), 3);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 2);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
 
         // SAME as above, but with a different hint
@@ -692,17 +706,17 @@ mod tests {
         assert_eq!(p.make_conn(1).await.is_err(), true);
         // but there is one connection in flight
         assert_eq!(p.num_conns(), 2);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 2);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 0);
         c.reset_state();
         // c should go back to the pool
         drop(c);
         assert_eq!(p.num_conns(), 3);
-        assert_eq!(p.queues[0].reserved(), 2);
+        assert_eq!(p.queues[0].reserved_count(), 2);
         assert_eq!(p.queues[0].num_conns(), 2);
-        assert_eq!(p.queues[1].reserved(), 1);
+        assert_eq!(p.queues[1].reserved_count(), 1);
         assert_eq!(p.queues[1].num_conns(), 1);
     }
 }

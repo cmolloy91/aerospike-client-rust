@@ -319,6 +319,14 @@ impl Node {
         self.failures.load(Ordering::Relaxed)
     }
 
+    /// Connections this node's pool owns, queued or on loan — see
+    /// [`ConnectionPool::reserved_count`]. The pool is private, so this is the
+    /// only way out for a caller that wants to watch pool occupancy; at
+    /// `max_conns_per_node` the pool can no longer open connections.
+    pub fn pool_reserved(&self) -> usize {
+        self.connection_pool.reserved_count()
+    }
+
     fn reset_failures(&self) {
         self.failures.store(0, Ordering::Relaxed);
     }
