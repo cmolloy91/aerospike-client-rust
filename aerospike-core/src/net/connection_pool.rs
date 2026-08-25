@@ -118,7 +118,11 @@ impl Queue {
             if let Some(conn) = connections.pop_front() {
                 drop(connections);
                 if conn.is_idle() {
-                    // let the connection drop and close
+                    // Let the connection drop and close. It held a reservation
+                    // while it sat in the queue, and this is a bare Connection
+                    // — only PooledConnection::drop releases capacity, so the
+                    // slot has to be released here by hand.
+                    self.reduce_capacity();
                     continue;
                 }
                 connection = conn;
@@ -464,6 +468,38 @@ mod tests {
         assert_eq!(get_and_invalidate!(q).is_err(), true);
         assert_eq!(q.num_conns(), 0);
         assert_eq!(q.reserved(), 0);
+    }
+
+    /// A connection reaped for being idle has to give its slot back by hand:
+    /// `get` drops a bare `Connection`, so `PooledConnection::drop` — the only
+    /// other thing that releases capacity — never runs for it.
+    #[aerospike_macro::test]
+    async fn idle_connection_releases_its_slot() {
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy {
+            idle_timeout: 1,
+            ..ClientPolicy::default()
+        };
+
+        let q = Queue::with_capacity(1, host.clone(), policy.clone());
+        let c = Connection::new(&host, &policy, None)
+            .await
+            .expect("creating dummy connection failed");
+        put_back_with_reserve!(q, c);
+        assert_eq!(q.reserved(), 1);
+
+        // Blocking sleep rather than the runtime's: this test is runtime-generic
+        // and only needs wall-clock time to pass for `is_idle`.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // The one queued connection is now idle, so `get` discards it and
+        // reports the queue as empty.
+        assert_eq!(q.get().is_err(), true);
+        assert_eq!(q.num_conns(), 0);
+        // Without the release this stays at 1, and a capacity-1 queue can never
+        // open another connection for the rest of the pool's life.
+        assert_eq!(q.reserved(), 0);
+        assert_eq!(q.reserve_capacity(), true);
     }
 
     #[aerospike_macro::test]
