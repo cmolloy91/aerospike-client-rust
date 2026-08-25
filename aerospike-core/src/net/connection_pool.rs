@@ -255,6 +255,12 @@ impl ConnectionPool {
                         });
                     }
                     Err(e) => {
+                        // Release the slot reserved above. The reservation is
+                        // owned by the connection it was taken for, and that
+                        // connection was never created — without this the slot
+                        // is burned for the lifetime of the pool, since nothing
+                        // else can attribute it back to this failed dial.
+                        queue.reduce_capacity();
                         return Err(e);
                     }
                 }
