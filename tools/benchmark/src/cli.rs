@@ -69,6 +69,9 @@ pub struct Options {
     pub cores: i64,
     pub workload: Workload,
     pub conn_pools_per_node: usize,
+    pub max_conns_per_node: usize,
+    pub idle_timeout: u32,
+    pub connect_timeout: u32,
     pub use_services_alternate: bool,
     pub ip_map: Option<HashMap<String, String>>,
     pub bins: usize,
@@ -103,6 +106,10 @@ pub fn parse_options() -> Result<Options, String> {
         workload,
         conn_pools_per_node: usize::from_str(matches.value_of("connPoolsPerNode").unwrap())
             .unwrap(),
+        max_conns_per_node: usize::from_str(matches.value_of("max_conns_per_node").unwrap())
+            .unwrap(),
+        idle_timeout: u32::from_str(matches.value_of("idle_timeout").unwrap()).unwrap(),
+        connect_timeout: u32::from_str(matches.value_of("connect_timeout").unwrap()).unwrap(),
         use_services_alternate: matches.is_present("use_services_alternate"),
         ip_map: ip_map_str.as_deref().map(parse_ip_map).transpose()?,
         bins: usize::from_str(matches.value_of("bins").unwrap()).unwrap(),
@@ -163,6 +170,12 @@ fn custom_validations(opts: &Options) -> Result<(), String> {
     if opts.duration_secs.is_some_and(|secs| secs == 0) {
         return Err("Duration must be greater than 0".to_string());
     }
+    if opts.conn_pools_per_node == 0 || opts.conn_pools_per_node > usize::from(u8::MAX) {
+        return Err("connPoolsPerNode must be between 1 and 255".to_string());
+    }
+    if opts.max_conns_per_node == 0 {
+        return Err("max-conns-per-node must be greater than 0".to_string());
+    }
     Ok(())
 }
 
@@ -219,6 +232,30 @@ fn build_cli() -> App<'static, 'static> {
             Arg::from_usage("-Y, --connPoolsPerNode 'Number of connection pools per node'")
                 .validator(|val| validate::<usize>(val, "Must be number".into()))
                 .default_value("1"),
+        )
+        .arg(
+            Arg::with_name("max_conns_per_node")
+                .long("max-conns-per-node")
+                .takes_value(true)
+                .help("Maximum pooled connections per Aerospike node")
+                .validator(|val| validate::<usize>(val, "Must be number".into()))
+                .default_value("256"),
+        )
+        .arg(
+            Arg::with_name("idle_timeout")
+                .long("idle-timeout")
+                .takes_value(true)
+                .help("Discard connections idle for this many milliseconds (0 disables reaping)")
+                .validator(|val| validate::<u32>(val, "Must be number".into()))
+                .default_value("30000"),
+        )
+        .arg(
+            Arg::with_name("connect_timeout")
+                .long("connect-timeout")
+                .takes_value(true)
+                .help("Connection-open timeout in milliseconds")
+                .validator(|val| validate::<u32>(val, "Must be number".into()))
+                .default_value("30000"),
         )
         .arg(
             Arg::with_name("use_services_alternate")

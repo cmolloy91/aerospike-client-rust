@@ -96,6 +96,9 @@ async fn benchmark(options: Options) {
 async fn connect(options: &Options) -> AerospikeResult<Client> {
     let mut policy = ClientPolicy::default();
     policy.conn_pools_per_node = options.conn_pools_per_node as u8;
+    policy.max_conns_per_node = options.max_conns_per_node;
+    policy.idle_timeout = options.idle_timeout;
+    policy.timeout = options.connect_timeout;
     policy.use_services_alternate = options.use_services_alternate;
     policy.ip_map = options.ip_map.clone();
     Client::new(&policy, &options.hosts).await
