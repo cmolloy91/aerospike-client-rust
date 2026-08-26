@@ -311,7 +311,7 @@ impl Node {
             return Ok(conn);
         }
 
-        self.connection_pool.make_conn(0).await
+        self.connection_pool.make_conn(usize::from(hint)).await
     }
 
     // Put a connection to the node back in the connection pool
@@ -540,8 +540,7 @@ mod node_tests {
 
     use super::Node;
 
-    fn test_node() -> Node {
-        let policy = ClientPolicy::default();
+    fn test_node_with_policy(policy: ClientPolicy) -> Node {
         let nv = Arc::new(NodeValidator {
             name: "test-node".to_string(),
             aliases: vec![Host::new("127.0.0.1", 3000)],
@@ -552,6 +551,10 @@ mod node_tests {
             version: Version::default(),
         });
         Node::new(policy, nv)
+    }
+
+    fn test_node() -> Node {
+        test_node_with_policy(ClientPolicy::default())
     }
 
     /// One idle connection in the pool, using the test [`crate::net::Connection`] (no real socket).
@@ -565,6 +568,24 @@ mod node_tests {
         node.put_connection(pconn);
         assert_eq!(node.connection_pool.num_conns(), 1);
         node
+    }
+
+    #[aerospike_macro::test]
+    async fn get_connection_uses_hint_when_opening_a_connection() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 2,
+            conn_pools_per_node: 2,
+            ..ClientPolicy::default()
+        };
+        let node = test_node_with_policy(policy);
+
+        drop(
+            node.get_connection(1)
+                .await
+                .expect("get_connection uses a test connection"),
+        );
+
+        assert_eq!(node.connection_pool.reserved_per_queue(), vec![0, 1]);
     }
 
     #[aerospike_macro::test]

@@ -38,6 +38,13 @@ pub struct BatchOperateCommand {
 }
 
 impl BatchOperateCommand {
+    /// Which of the node's connection queues to start looking in. Single-record
+    /// commands use the key digest for this; without it every node-batch command
+    /// would start at queue 0 and crowd it while the other queues sit idle.
+    fn pool_hint(batch_ops: &[(BatchOperation, usize)]) -> u8 {
+        batch_ops.first().map_or(0, |(op, _)| op.key().digest[0])
+    }
+
     pub const fn new(
         policy: BatchPolicy,
         node: Arc<Node>,
@@ -165,7 +172,7 @@ impl BatchOperateCommand {
             return Ok(Some(err));
         }
 
-        let mut conn = match node.get_connection(0).await {
+        let mut conn = match node.get_connection(Self::pool_hint(batch_ops)).await {
             Ok(conn) => conn,
             Err(err) => {
                 warn!("Node {node}: {err}");
