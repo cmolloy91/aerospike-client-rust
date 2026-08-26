@@ -169,12 +169,24 @@ impl Connection {
         Ok(conn)
     }
 
+    /// Host name that makes the test-only [`Connection::new`] below fail. The
+    /// dummy socket it returns can never fail on its own, so tests that need to
+    /// exercise a failed open ask for this host.
+    #[cfg(test)]
+    pub(crate) const TEST_UNREACHABLE_HOST: &'static str = "connect-fail";
+
     #[cfg(test)]
     pub async fn new(
         host: &Host,
         policy: &ClientPolicy,
         _hashed_pass: Option<&String>,
     ) -> Result<Self> {
+        if host.name == Self::TEST_UNREACHABLE_HOST {
+            return Err(Error::Connection(
+                "Could not open network connection".to_string(),
+            ));
+        }
+
         let addr = host.address();
         let stream = Netsocket::TestDummy;
 

@@ -14,20 +14,23 @@
 // the License.
 
 use std::ops::{Deref, DerefMut, Drop};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use crate::errors::{Error, Result};
 use crate::net::{Connection, ConnectionState, Host};
 use crate::policy::ClientPolicy;
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use async_channel::{Receiver, Sender};
 
 #[derive(Debug)]
 struct SharedQueue {
-    connections: Mutex<VecDeque<Connection>>,
+    connections: Sender<Connection>,
+    receiver: Receiver<Connection>,
     // Total number of connections associated with the queue.
     // These connections may be in flight and not in the queue.
-    reserved: Mutex<usize>,
+    reserved: AtomicUsize,
     capacity: usize,
     host: Host,
     policy: ClientPolicy,
@@ -41,9 +44,13 @@ impl Queue {
     /// Creates a connection pool with a fixed capacity.
     pub fn with_capacity(capacity: usize, host: Host, policy: ClientPolicy) -> Self {
         let hashed_pass = policy.hashed_pass();
+        // `async_channel::bounded` requires a non-zero capacity. Queues with no
+        // assigned slots remain disabled because `reserve_capacity` always fails.
+        let (connections, receiver) = async_channel::bounded(capacity.max(1));
         let shared = SharedQueue {
-            connections: Mutex::new(VecDeque::with_capacity(capacity)),
-            reserved: Mutex::new(0),
+            connections,
+            receiver,
+            reserved: AtomicUsize::new(0),
             capacity,
             host,
             policy,
@@ -56,36 +63,30 @@ impl Queue {
     /// If so, it will increase the reserved value by one and return true.
     /// Otherwise, return false.
     pub fn reserve_capacity(&self) -> bool {
-        let mut reserved = self
-            .0
+        // Compare-and-swap rather than add-then-undo: a transient overshoot would
+        // make a concurrent caller see a full queue that is not actually full.
+        self.0
             .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reserved < self.0.capacity {
-            *reserved += 1;
-            drop(reserved);
-            return true;
-        }
-        false
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                (reserved < self.0.capacity).then_some(reserved + 1)
+            })
+            .is_ok()
     }
 
-    /// Decreases the reserved value by one, opening up capacity for more connections.
+    /// Returns the number of slots reserved by this queue.
     #[cfg(test)]
     fn reserved(&self) -> usize {
-        let reserved = self.0.reserved.lock().unwrap_or_else(|e| e.into_inner());
-        *reserved
+        self.0.reserved.load(Ordering::Relaxed)
     }
 
     /// Decreases the reserved value by one, opening up capacity for more connections.
     pub fn reduce_capacity(&self) {
-        let mut reserved = self
+        let _ = self
             .0
             .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reserved > 0 {
-            *reserved -= 1;
-        }
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                reserved.checked_sub(1)
+            });
     }
 
     /// Creates a new connection based on the queue's `ClientPolicy`.
@@ -110,31 +111,25 @@ impl Queue {
     pub fn get(&self) -> Result<PooledConnection> {
         let connection;
         loop {
-            let mut connections = self
-                .0
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(conn) = connections.pop_front() {
-                drop(connections);
-                if conn.is_idle() {
-                    // let the connection drop and close
-                    drop(conn);
-                    self.reduce_capacity();
-                    continue;
-                }
-
-                // A server restart leaves the pool full of dead sockets
-                // that get handed out and fail on the first read.
-                if !conn.is_alive() {
-                    drop(conn);
-                    self.reduce_capacity();
-                    continue;
-                }
-                connection = conn;
-                break;
+            let Ok(conn) = self.0.receiver.try_recv() else {
+                return Err(Error::NoMoreConnections);
+            };
+            if conn.is_idle() {
+                // Let the expired connection drop and return its slot.
+                drop(conn);
+                self.reduce_capacity();
+                continue;
             }
-            return Err(Error::NoMoreConnections);
+
+            // A server restart leaves the pool full of dead sockets
+            // that get handed out and fail on the first read.
+            if !conn.is_alive() {
+                drop(conn);
+                self.reduce_capacity();
+                continue;
+            }
+            connection = conn;
+            break;
         }
         Ok(PooledConnection {
             queue: self.clone(),
@@ -146,36 +141,26 @@ impl Queue {
     /// Putting back a connection in the queue does not reserve capacity.
     /// You should reserve capacity before putting back the connection in the queue.
     pub fn put_back(&self, conn: Connection) {
-        let mut connections = self
-            .0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if conn.state == ConnectionState::Ready && connections.len() < self.0.capacity {
-            connections.push_back(conn);
+        if conn.state == ConnectionState::Ready && self.0.connections.try_send(conn).is_ok() {
+            return;
         }
-        // otherwise let it drop
+
+        // The connection was not returned to the queue, so it must not keep
+        // consuming a slot. This also handles a full queue defensively.
+        self.reduce_capacity();
     }
 
     /// Removes all the connections from the queue.
     pub fn clear(&self) {
-        let mut connections = self
-            .0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for mut conn in connections.drain(..) {
+        while let Ok(mut conn) = self.0.receiver.try_recv() {
             conn.close();
+            self.reduce_capacity();
         }
     }
 
     /// Returns the current number of connection in the queue.
     pub fn num_conns(&self) -> usize {
-        self.0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.0.receiver.len()
     }
 }
 
@@ -257,17 +242,7 @@ impl ConnectionPool {
                 i = 0;
             }
             if queue.reserve_capacity() {
-                match queue.make_conn().await {
-                    Ok(conn) => {
-                        return Ok(PooledConnection {
-                            queue: queue.clone(),
-                            conn: Some(conn),
-                        });
-                    }
-                    Err(e) => {
-                        return Err(e);
-                    }
-                }
+                return Self::finish_open(queue.clone(), queue.make_conn().await);
             }
             attempts -= 1;
             if attempts == 0 {
@@ -295,6 +270,24 @@ impl ConnectionPool {
             sum += q.num_conns();
         }
         sum
+    }
+
+    fn finish_open(queue: Queue, result: Result<Connection>) -> Result<PooledConnection> {
+        match result {
+            Ok(conn) => Ok(PooledConnection {
+                queue,
+                conn: Some(conn),
+            }),
+            Err(err) => {
+                queue.reduce_capacity();
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_per_queue(&self) -> Vec<usize> {
+        self.queues.iter().map(Queue::reserved).collect()
     }
 
     /// If a connection was dropped in a state that was not [`ConnectionState::Ready`],
@@ -361,6 +354,11 @@ impl DerefMut for PooledConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use futures::future::join_all;
+
+    use crate::errors::Error;
     use crate::net::{Connection, ConnectionState};
 
     use super::{ClientPolicy, ConnectionPool, Host, Queue};
@@ -656,7 +654,11 @@ mod tests {
             pconn.set_state(ConnectionState::Writing);
         }
 
-        assert_eq!(p.queues[0].reserved(), 0, "non-Ready drop must free the slot");
+        assert_eq!(
+            p.queues[0].reserved(),
+            0,
+            "non-Ready drop must free the slot"
+        );
         assert_eq!(p.num_conns(), 0, "non-Ready conn must not reach the queue");
     }
 
@@ -712,5 +714,113 @@ mod tests {
         let fixed_total = fixed.queues.iter().map(|q| q.reserved()).sum::<usize>();
         assert_eq!(fixed_total, min, "Ready loop reaches min");
         assert_eq!(fixed.num_conns(), min);
+    }
+
+    #[aerospike_macro::test]
+    async fn failed_open_releases_reserved_capacity() {
+        let queue = Queue::with_capacity(1, Host::new("some-url", 30000), ClientPolicy::default());
+        assert!(queue.reserve_capacity());
+        assert_eq!(queue.reserved(), 1);
+
+        let error = ConnectionPool::finish_open(
+            queue.clone(),
+            Err(Error::Connection(
+                "simulated connection failure".to_string(),
+            )),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Connection(_)));
+        assert_eq!(queue.reserved(), 0, "a failed open must return its slot");
+        assert!(
+            queue.reserve_capacity(),
+            "the queue must accept a later open"
+        );
+    }
+
+    /// End-to-end version of the above: drive real (test-mode) failed opens
+    /// through `make_conn` and show the queue is still usable afterwards. On an
+    /// unpatched client the third call returns `ClientError` because the two
+    /// leaked slots have permanently filled the queue.
+    #[aerospike_macro::test]
+    async fn repeated_failed_opens_do_not_exhaust_the_pool() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 2,
+            conn_pools_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        let pool = ConnectionPool::new(
+            Host::new(Connection::TEST_UNREACHABLE_HOST, 3000),
+            policy,
+        );
+
+        for attempt in 0..10 {
+            let error = pool.make_conn(0).await.unwrap_err();
+            assert!(
+                matches!(error, Error::Connection(_)),
+                "attempt {} lost pool capacity: {}",
+                attempt,
+                error
+            );
+        }
+
+        assert_eq!(pool.reserved_per_queue(), vec![0]);
+    }
+
+    #[aerospike_macro::test]
+    async fn expired_connection_releases_reserved_capacity() {
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy {
+            idle_timeout: 1,
+            ..ClientPolicy::default()
+        };
+        let pool = ConnectionPool::new(host, policy);
+
+        drop(
+            pool.make_conn(0)
+                .await
+                .expect("make_conn uses a test connection"),
+        );
+        assert_eq!(pool.reserved_per_queue(), vec![1]);
+
+        aerospike_rt::sleep(Duration::from_millis(10)).await;
+        assert!(matches!(pool.get(0), Err(Error::NoMoreConnections)));
+        assert_eq!(pool.reserved_per_queue(), vec![0]);
+        assert!(
+            pool.make_conn(0).await.is_ok(),
+            "the expired slot must be reusable"
+        );
+    }
+
+    #[aerospike_macro::test]
+    async fn concurrent_get_and_return_keeps_all_slots() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 64,
+            ..ClientPolicy::default()
+        };
+        let pool = std::sync::Arc::new(ConnectionPool::new(Host::new("some-url", 30000), policy));
+
+        for _ in 0..64 {
+            drop(
+                pool.make_conn(0)
+                    .await
+                    .expect("make_conn uses a test connection"),
+            );
+        }
+
+        let workers = (0..32).map(|_| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..32 {
+                    let connection = pool.get(0).expect("a connection should be available");
+                    aerospike_rt::sleep(Duration::from_micros(1)).await;
+                    drop(connection);
+                }
+            }
+        });
+        join_all(workers).await;
+
+        assert_eq!(pool.num_conns(), 64);
+        assert_eq!(pool.reserved_per_queue(), vec![64]);
     }
 }
