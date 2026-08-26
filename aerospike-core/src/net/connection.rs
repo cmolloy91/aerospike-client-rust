@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 use crate::commands::admin_command::AdminCommand;
 use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
+
+/// Group-read buffers grow in these increments, matching the Java client's 16KB rounding.
+const CACHE_GROWTH_INCREMENT: usize = 16 * 1024;
 use crate::errors::{Error, Result};
 use crate::net::Host;
 use crate::policy::{AuthMode, ClientPolicy};
@@ -600,18 +603,27 @@ pub struct BufferedConn<'a> {
 
     cache: Vec<u8>,
     pos: usize,
+    // Bytes of `cache` currently holding group data. Tracked separately from
+    // `cache.len()` so that growing the buffer, not refilling it, is what costs.
+    filled: usize,
+    // Socket reads performed for the current group. One is the target.
+    #[cfg(test)]
+    fills: usize,
 
     pub(crate) limit: usize,
     bytes_read: usize,
 }
 
 impl<'a> BufferedConn<'a> {
-    pub fn new(conn: &'a mut Connection) -> Self {
+    pub const fn new(conn: &'a mut Connection) -> Self {
         BufferedConn {
             conn,
-            cache: Vec::with_capacity(4 * 1024),
+            cache: Vec::new(),
             limit: 0,
             pos: 0,
+            filled: 0,
+            #[cfg(test)]
+            fills: 0,
             bytes_read: 0,
         }
     }
@@ -644,13 +656,30 @@ impl<'a> BufferedConn<'a> {
     }
 
     fn set_limit(&mut self, size: usize) -> Result<()> {
+        // Sanity-check the size the stream declared before trusting it, as the Java
+        // client does. A corrupted stream can claim an enormous group length, and this
+        // fails fast on the header rather than part-way through a read.
+        if size > MAX_BUFFER_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "Invalid size for buffer: {size}"
+            )));
+        }
+
         self.limit = size;
         self.pos = 0;
+        self.filled = 0;
+        #[cfg(test)]
+        {
+            self.fills = 0;
+        }
         self.bytes_read = 0;
-        self.resize_cache(0)
+        Ok(())
     }
 
-    fn resize_cache(&mut self, size: usize) -> Result<()> {
+    /// Grows the cache to hold at least `size` bytes, rounding up and never shrinking.
+    /// Mirrors the Java client, which rounds group buffers up in 16KB increments and
+    /// only reallocates when a group exceeds the current buffer.
+    fn grow_cache(&mut self, size: usize) -> Result<()> {
         // Corrupted data streams can result in a huge length.
         // Do a sanity check here.
         if size > MAX_BUFFER_SIZE {
@@ -659,7 +688,12 @@ impl<'a> BufferedConn<'a> {
             )));
         }
 
-        self.cache.resize(size, 0);
+        if size > self.cache.len() {
+            let capacity = size
+                .next_multiple_of(CACHE_GROWTH_INCREMENT)
+                .min(MAX_BUFFER_SIZE);
+            self.cache.resize(capacity, 0);
+        }
 
         Ok(())
     }
@@ -667,22 +701,26 @@ impl<'a> BufferedConn<'a> {
     async fn fill_buffer(&mut self) -> Result<usize> {
         // fill_buffer fills the buffer from the beginning.
         // The buffer should have been completely consumed before calling this function
-        if self.pos != self.cache.len() || self.limit == 0 {
+        if self.pos != self.filled || self.limit == 0 {
             return Ok(0);
         }
 
-        let size = min(self.cache.capacity(), self.limit);
-        self.resize_cache(size)?;
+        // Pull the whole remaining group in one read, then serve every field read from
+        // memory, as the Java client does. Filling a fixed 4KB window instead cost a
+        // socket read -- and a park/wake plus future re-poll on partial arrival -- every
+        // few fields, which is where the CPU went under high connection counts.
+        let size = self.limit;
+        self.grow_cache(size)?;
 
         let deadline = self.conn.deadline();
         let read_result = match self.conn.conn {
             Netsocket::Tcp(ref mut conn) => {
-                aerospike_rt::timeout(deadline, conn.read_exact(&mut self.cache)).await
+                aerospike_rt::timeout(deadline, conn.read_exact(&mut self.cache[..size])).await
             }
 
             #[cfg(feature = "tls")]
             Netsocket::Tls(ref mut conn) => {
-                aerospike_rt::timeout(deadline, conn.read_exact(&mut self.cache)).await
+                aerospike_rt::timeout(deadline, conn.read_exact(&mut self.cache[..size])).await
             }
             #[cfg(test)]
             _ => unreachable!(),
@@ -690,8 +728,8 @@ impl<'a> BufferedConn<'a> {
 
         match read_result {
             Ok(Ok(_)) => {
-                self.limit -= self.cache.len();
-                self.conn.bytes_read += self.cache.len();
+                self.limit -= size;
+                self.conn.bytes_read += size;
             }
             Ok(Err(e)) => return Err(Error::Connection(format!("buffered_read: {e}"))),
             Err(_) => {
@@ -701,7 +739,12 @@ impl<'a> BufferedConn<'a> {
             }
         }
 
+        self.filled = size;
         self.pos = 0;
+        #[cfg(test)]
+        {
+            self.fills += 1;
+        }
         Ok(size)
     }
 
@@ -736,7 +779,7 @@ impl<'a> BufferedConn<'a> {
             self.conn.bytes_read += count as usize;
         }
 
-        let _ = self.resize_cache(0);
+        self.filled = 0;
         self.pos = 0;
         assert!(self.exhausted());
 
@@ -752,19 +795,12 @@ impl<'a> BufferedConn<'a> {
 
     #[inline]
     const fn len(&self) -> usize {
-        self.cache.len() - self.pos
+        self.filled - self.pos
     }
 
     #[inline]
     const fn empty(&self) -> bool {
         self.len() == 0
-    }
-
-    fn cached_read_rest(&mut self) -> usize {
-        if !self.empty() {
-            return self.cached_read(0, self.len());
-        }
-        0
     }
 
     fn cached_read(&mut self, pos: usize, size: usize) -> usize {
@@ -782,22 +818,17 @@ impl<'a> BufferedConn<'a> {
             self.fill_buffer().await?;
         }
 
-        if size <= self.len() {
-            self.cached_read(0, size);
-        } else if size > self.len() {
-            // we have data left in the buffer, but we need more
-            let cached = self.cached_read_rest();
-            let remaining = size - cached;
-            if remaining > self.cache.capacity() / 2 {
-                // read directly
-                self.conn.read_buffer_at(cached, remaining).await?;
-                self.limit -= remaining;
-            } else {
-                // fill the buffer and read the rest of requested bytes
-                self.fill_buffer().await?;
-                self.cached_read(cached, remaining);
-            }
+        // `fill_buffer` pulls the whole group, so the cache holds the rest of it and a
+        // field read can always be served from memory. Wanting more than remains means
+        // the stream declared a group smaller than the records inside it.
+        if size > self.len() {
+            return Err(Error::BadResponse(format!(
+                "group short of data: {} bytes requested, {} remaining",
+                size,
+                self.len()
+            )));
         }
+        self.cached_read(0, size);
 
         self.bytes_read += size;
 
@@ -1068,6 +1099,92 @@ mod tests_eof_loopback {
             }
         });
         addr
+    }
+
+    /// Spawn a peer that writes `len` bytes of a known pattern in small chunks with a
+    /// yield between each, simulating a slow-trickling socket — the condition under
+    /// which a fixed-size fill costs a park/wake cycle per few fields.
+    async fn spawn_dribbling_peer(len: usize, chunk: usize) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        aerospike_rt::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                for part in payload.chunks(chunk) {
+                    if sock.write_all(part).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    aerospike_rt::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+        addr
+    }
+
+    /// A trickling group must still be reassembled byte-for-byte when drawn off in
+    /// many small reads, and the group must be consumed exactly.
+    #[aerospike_macro::test]
+    async fn buffered_conn_reassembles_a_dribbled_group() {
+        const LEN: usize = 40 * 1024; // spans several 16KB growth increments
+        let addr = spawn_dribbling_peer(LEN, 1_000).await;
+        let mut conn = conn_from_stream(TcpStream::connect(addr).await.unwrap());
+        let mut buffered = BufferedConn::new(&mut conn);
+        buffered.set_limit_body(LEN).unwrap();
+
+        // Draw the group off in uneven pieces, the way parse_record does per bin.
+        let mut got = Vec::with_capacity(LEN);
+        let mut taken = 0;
+        for step in [8usize, 13, 500, 4_097, 31].iter().cycle() {
+            let want = (*step).min(LEN - taken);
+            if want == 0 {
+                break;
+            }
+            buffered.read_buffer(want).await.unwrap();
+            got.extend_from_slice(&buffered.buffer().data_buffer[..want]);
+            taken += want;
+        }
+
+        let expected: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        assert_eq!(got.len(), LEN);
+        assert_eq!(got, expected, "dribbled group was reassembled incorrectly");
+        assert_eq!(buffered.bytes_read(), LEN);
+        assert!(buffered.exhausted(), "group must be fully consumed");
+        // The point of the change: one socket read per group, not one per 4KB window.
+        // Filling a fixed 4KB buffer took 10 reads for this group.
+        assert_eq!(
+            buffered.fills, 1,
+            "a group must be read in a single socket read"
+        );
+    }
+
+    /// Reading past what the group declared must be reported, not silently under-run
+    /// the remaining-bytes counter.
+    #[aerospike_macro::test]
+    async fn buffered_conn_rejects_read_past_group() {
+        let addr = spawn_dribbling_peer(64, 64).await;
+        let mut conn = conn_from_stream(TcpStream::connect(addr).await.unwrap());
+        let mut buffered = BufferedConn::new(&mut conn);
+        buffered.set_limit_body(64).unwrap();
+
+        buffered.read_buffer(64).await.unwrap();
+        let err = buffered.read_buffer(1).await.unwrap_err();
+        assert!(
+            matches!(err, Error::BadResponse(_)),
+            "expected BadResponse, got {:?}",
+            err
+        );
+    }
+
+    /// A group size the stream could not legitimately declare is rejected up front.
+    #[aerospike_macro::test]
+    async fn buffered_conn_rejects_absurd_group_size() {
+        let addr = spawn_idle_peer().await;
+        let mut conn = conn_from_stream(TcpStream::connect(addr).await.unwrap());
+        let mut buffered = BufferedConn::new(&mut conn);
+        let err = buffered.set_limit_body(MAX_BUFFER_SIZE + 1).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
     }
 
     /// Spawn a peer that accepts and holds the socket open silently —
