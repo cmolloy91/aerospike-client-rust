@@ -444,6 +444,18 @@ impl BatchOperation {
         }
     }
 
+    /// Move the resulting batch record out, consuming the operation. Used when
+    /// assembling the caller's results, where the operation is dropped immediately
+    /// afterwards and `batch_record`'s deep clone of the record's bins is wasted.
+    pub(crate) fn into_batch_record(self) -> BatchRecord {
+        match self {
+            Self::Read { br, .. }
+            | Self::Write { br, .. }
+            | Self::Delete { br, .. }
+            | Self::UDF { br, .. } => br,
+        }
+    }
+
     /// Return the resulting batch record.
     pub fn batch_record(&self) -> BatchRecord {
         match self {
