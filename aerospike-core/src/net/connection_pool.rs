@@ -19,13 +19,12 @@ use std::sync::Arc;
 use crate::errors::{Error, Result};
 use crate::net::{Connection, ConnectionState, Host};
 use crate::policy::ClientPolicy;
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use crossbeam_queue::ArrayQueue;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug)]
 struct SharedQueue {
-    connections: Mutex<VecDeque<Connection>>,
+    connections: ArrayQueue<Connection>,
     // Total number of connections associated with the queue.
     // These connections may be in flight and not in the queue.
     reserved: AtomicUsize,
@@ -43,7 +42,7 @@ impl Queue {
     pub fn with_capacity(capacity: usize, host: Host, policy: ClientPolicy) -> Self {
         let hashed_pass = policy.hashed_pass();
         let shared = SharedQueue {
-            connections: Mutex::new(VecDeque::with_capacity(capacity)),
+            connections: ArrayQueue::new(capacity.max(1)),
             reserved: AtomicUsize::new(0),
             capacity,
             host,
@@ -99,64 +98,48 @@ impl Queue {
 
     /// Takes a connection out of the queue.
     pub fn get(&self) -> Result<PooledConnection> {
-        let connection;
         loop {
-            let mut connections = self
-                .0
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(conn) = connections.pop_front() {
-                drop(connections);
-                if conn.is_idle() {
-                    // let the connection drop and close
-                    continue;
+            match self.0.connections.pop() {
+                Some(conn) => {
+                    if conn.is_idle() {
+                        // Idle: let it drop and close. It held a reserved slot,
+                        // so release it here — otherwise the slot leaks.
+                        self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    return Ok(PooledConnection {
+                        queue: self.clone(),
+                        conn: Some(conn),
+                    });
                 }
-                connection = conn;
-                break;
+                None => return Err(Error::NoMoreConnections),
             }
-            return Err(Error::NoMoreConnections);
         }
-        Ok(PooledConnection {
-            queue: self.clone(),
-            conn: Some(connection),
-        })
     }
 
-    /// Puts the connection back into the queue.
-    /// Putting back a connection in the queue does not reserve capacity.
-    /// You should reserve capacity before putting back the connection in the queue.
+    /// Puts a connection back into the queue. A connection that cannot be
+    /// stored (not ready, or the queue is unexpectedly full) held a reserved
+    /// slot, so release it here rather than leaking it.
     pub fn put_back(&self, conn: Connection) {
-        let mut connections = self
-            .0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if conn.state == ConnectionState::Ready && connections.len() < self.0.capacity {
-            connections.push_back(conn);
+        if conn.state == ConnectionState::Ready {
+            if self.0.connections.push(conn).is_err() {
+                self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+            }
+        } else {
+            self.0.reserved.fetch_sub(1, Ordering::AcqRel);
         }
-        // otherwise let it drop
     }
 
-    /// Removes all the connections from the queue.
+    /// Removes all connections from the queue, closing them.
     pub fn clear(&self) {
-        let mut connections = self
-            .0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for mut conn in connections.drain(..) {
+        while let Some(mut conn) = self.0.connections.pop() {
             conn.close();
         }
     }
 
-    /// Returns the current number of connection in the queue.
+    /// Returns the current number of connections in the queue.
     pub fn num_conns(&self) -> usize {
-        self.0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.0.connections.len()
     }
 }
 
