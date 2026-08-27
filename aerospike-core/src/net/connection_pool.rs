@@ -75,7 +75,8 @@ impl Queue {
     /// released exactly once (see the loss paths in `get`/`put_back` and
     /// `PooledConnection::drop`), so `reserved` never underflows.
     pub fn reduce_capacity(&self) {
-        self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "reserved underflow: released a slot that was never reserved");
     }
 
     /// Creates a new connection based on the queue's `ClientPolicy`.
@@ -104,7 +105,8 @@ impl Queue {
                     if conn.is_idle() {
                         // Idle: let it drop and close. It held a reserved slot,
                         // so release it here — otherwise the slot leaks.
-                        self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+                        let prev = self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+                        debug_assert!(prev > 0, "reserved underflow: released a slot that was never reserved");
                         continue;
                     }
                     return Ok(PooledConnection {
@@ -123,10 +125,12 @@ impl Queue {
     pub fn put_back(&self, conn: Connection) {
         if conn.state == ConnectionState::Ready {
             if self.0.connections.push(conn).is_err() {
-                self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+                let prev = self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(prev > 0, "reserved underflow: released a slot that was never reserved");
             }
         } else {
-            self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "reserved underflow: released a slot that was never reserved");
         }
     }
 
@@ -229,6 +233,7 @@ impl ConnectionPool {
                         });
                     }
                     Err(e) => {
+                        queue.reduce_capacity();
                         return Err(e);
                     }
                 }
