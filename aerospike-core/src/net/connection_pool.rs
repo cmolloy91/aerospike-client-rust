@@ -21,13 +21,14 @@ use crate::net::{Connection, ConnectionState, Host};
 use crate::policy::ClientPolicy;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug)]
 struct SharedQueue {
     connections: Mutex<VecDeque<Connection>>,
     // Total number of connections associated with the queue.
     // These connections may be in flight and not in the queue.
-    reserved: Mutex<usize>,
+    reserved: AtomicUsize,
     capacity: usize,
     host: Host,
     policy: ClientPolicy,
@@ -43,7 +44,7 @@ impl Queue {
         let hashed_pass = policy.hashed_pass();
         let shared = SharedQueue {
             connections: Mutex::new(VecDeque::with_capacity(capacity)),
-            reserved: Mutex::new(0),
+            reserved: AtomicUsize::new(0),
             capacity,
             host,
             policy,
@@ -52,40 +53,30 @@ impl Queue {
         Queue(Arc::new(shared))
     }
 
-    /// Checks if the queue has capacity for another connection.
-    /// If so, it will increase the reserved value by one and return true.
-    /// Otherwise, return false.
+    /// Reserves a connection slot if the queue is below capacity.
+    ///
+    /// Wait-free: one unconditional `fetch_add`, and a corrective `fetch_sub`
+    /// only when we overshot. A racing pair may briefly push `reserved` past
+    /// `capacity`; the losers immediately give the slot back and dial nothing.
     pub fn reserve_capacity(&self) -> bool {
-        let mut reserved = self
-            .0
-            .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reserved < self.0.capacity {
-            *reserved += 1;
-            drop(reserved);
-            return true;
+        if self.0.reserved.fetch_add(1, Ordering::AcqRel) < self.0.capacity {
+            true
+        } else {
+            self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+            false
         }
-        false
     }
 
-    /// Decreases the reserved value by one, opening up capacity for more connections.
     #[cfg(test)]
     fn reserved(&self) -> usize {
-        let reserved = self.0.reserved.lock().unwrap_or_else(|e| e.into_inner());
-        *reserved
+        self.0.reserved.load(Ordering::Acquire)
     }
 
-    /// Decreases the reserved value by one, opening up capacity for more connections.
+    /// Releases one reserved slot. A plain decrement: every reserved slot is
+    /// released exactly once (see the loss paths in `get`/`put_back` and
+    /// `PooledConnection::drop`), so `reserved` never underflows.
     pub fn reduce_capacity(&self) {
-        let mut reserved = self
-            .0
-            .reserved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *reserved > 0 {
-            *reserved -= 1;
-        }
+        self.0.reserved.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Creates a new connection based on the queue's `ClientPolicy`.
