@@ -798,7 +798,7 @@ pub fn list_val(val: Vec<Value>) -> Expression {
 #[allow(clippy::implicit_hasher)]
 pub fn map_val<M: MapLike<Value, Value>>(val: M) -> Expression {
     let val = match val.value() {
-        (Some(m), None) => Value::HashMap(m),
+        (Some(m), None) => Value::HashMap(Box::new(m)),
         (None, Some(m)) => Value::OrderedMap(m),
         _ => unreachable!(),
     };

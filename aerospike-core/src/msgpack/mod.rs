@@ -14,4 +14,6 @@
 // the License.
 
 pub mod decoder;
+#[cfg(test)]
+mod decode_bench;
 pub mod encoder;

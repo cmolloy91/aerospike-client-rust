@@ -13,13 +13,11 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-use std::collections::{BTreeMap, HashMap};
 use std::vec::Vec;
 
 use crate::commands::buffer::Buffer;
 use crate::commands::ParticleType;
 use crate::errors::{Error, Result};
-use crate::operations::MapOrder;
 use crate::value::Value;
 
 pub fn unpack_value_list(buf: &mut Buffer) -> Result<Value> {
@@ -41,7 +39,7 @@ pub fn unpack_value_list(buf: &mut Buffer) -> Result<Value> {
 
 pub fn unpack_value_map(buf: &mut Buffer) -> Result<Value> {
     if buf.data_buffer.is_empty() {
-        return Ok(Value::from(HashMap::with_capacity(0)));
+        return Ok(Value::KeyValueList(vec![]));
     }
 
     let ltype: u8 = buf.read_u8(None);
@@ -71,70 +69,34 @@ fn unpack_list(buf: &mut Buffer, mut count: usize) -> Result<Value> {
     Ok(Value::from(list))
 }
 
-fn map_order(buf: &Buffer) -> MapOrder {
-    let map_type = buf.peek();
-
-    // Check for extension that the server uses.
-    if map_type == 0xc7 {
-        let extension_type = buf.peek_n(1);
-        if extension_type == 0 {
-            let map_bits = buf.peek_n(2);
-
-            // Extension is a map type.  Determine which one.
-            if map_bits & 0x08 != 0 {
-                // Index/rank range result where order needs to be preserved.
-                return MapOrder::KeyValueOrdered;
-            } else if map_bits & 0x01 != 0 {
-                // Sorted map
-                return MapOrder::KeyOrdered;
-            }
-        }
-    }
-    MapOrder::Unordered
-}
-
 fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
-    let mut order = MapOrder::Unordered;
+    // Aerospike prepends a map-order marker as a synthetic first entry whose
+    // key is an ext-typed value (see `is_ext`). We don't act on the ordering
+    // hint — every consumer of a decoded map iterates its entries rather than
+    // doing keyed lookups — so consume and discard the marker entry and return
+    // a flat `KeyValueList` for maps of every order.
+    //
+    // This deliberately no longer builds `HashMap`/`OrderedMap`: doing so cost
+    // a `SipHash` over every key (String keys for the `eids` bin) plus a
+    // hashmap allocation/resize, all for a structure the caller only iterates.
+    //
+    // ponytail: KeyValueList for all maps. Duplicate keys (which a real
+    // Aerospike map never contains) are preserved rather than deduped, and map
+    // ordering is whatever the server sent. Revisit only if a consumer needs
+    // O(1) lookup or dedup on decoded map data.
     if count > 0 && is_ext(buf.peek()) {
-        order = map_order(buf);
-
-        let _uv = unpack_value(buf);
-        let _uv = unpack_value(buf);
+        let _marker_key = unpack_value(buf)?;
+        let _marker_val = unpack_value(buf)?;
         count -= 1;
     }
 
-    match order {
-        MapOrder::Unordered => {
-            let mut map: HashMap<Value, Value> = HashMap::with_capacity(count);
-            for _ in 0..count {
-                let key = unpack_value(buf)?;
-                let val = unpack_value(buf)?;
-                map.insert(key, val);
-            }
-
-            Ok(Value::from(map))
-        }
-        MapOrder::KeyOrdered => {
-            let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-            for _ in 0..count {
-                let key = unpack_value(buf)?;
-                let val = unpack_value(buf)?;
-                map.insert(key, val);
-            }
-
-            Ok(Value::OrderedMap(map))
-        }
-        MapOrder::KeyValueOrdered => {
-            let mut list: Vec<(Value, Value)> = Vec::with_capacity(count);
-            for _ in 0..count {
-                let key = unpack_value(buf)?;
-                let val = unpack_value(buf)?;
-                list.push((key, val));
-            }
-
-            Ok(Value::KeyValueList(list))
-        }
+    let mut list: Vec<(Value, Value)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = unpack_value(buf)?;
+        let val = unpack_value(buf)?;
+        list.push((key, val));
     }
+    Ok(Value::KeyValueList(list))
 }
 
 fn unpack_blob(buf: &mut Buffer, count: usize) -> Result<Value> {

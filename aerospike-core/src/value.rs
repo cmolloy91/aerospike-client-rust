@@ -178,7 +178,15 @@ pub enum Value {
     /// collection and is associated with a value. Map values can be any supported data
     /// type.
     /// Map keys can only be of type String, Bytes, Integer, and that this will be enforced by the client and server.
-    HashMap(HashMap<Value, Value>),
+    ///
+    /// Boxed so this variant does not inflate `size_of::<Value>()`: an inline
+    /// `HashMap` is ~48 bytes and would be paid by *every* `Value` (notably each
+    /// element of a `List`/`KeyValueList`), even the billions of `Int`s decoded
+    /// from segment lists. Boxing keeps `Value` at the size of its next-largest
+    /// variant (`String`/`Vec`, ~24 bytes). The decoder no longer produces this
+    /// variant (see `msgpack::decoder::unpack_map`); it remains for the encode
+    /// path and expression filters that still construct maps.
+    HashMap(Box<HashMap<Value, Value>>),
 
     /// `OrderedMap` data type where the map entries are sorted based key ordering (K-ordered maps).
     /// Each key can only appear once in a collection and is associated with a value.
@@ -452,7 +460,7 @@ impl From<Vec<Value>> for Value {
 
 impl From<HashMap<Value, Value>> for Value {
     fn from(val: HashMap<Value, Value>) -> Value {
-        Value::HashMap(val)
+        Value::HashMap(Box::new(val))
     }
 }
 
@@ -707,7 +715,7 @@ impl TryFrom<Value> for HashMap<Value, Value> {
     type Error = String;
     fn try_from(val: Value) -> std::result::Result<Self, Self::Error> {
         match val {
-            Value::HashMap(v) => Ok(v),
+            Value::HashMap(v) => Ok(*v),
             _ => Err(format!(
                 "Invalid type conversion from Value::{} to {}",
                 val.particle_type(),
@@ -925,7 +933,7 @@ macro_rules! as_map {
             $(
                 temp_map.insert(as_val!($k), as_val!($v));
             )*
-            $crate::Value::HashMap(temp_map)
+            $crate::Value::HashMap(Box::new(temp_map))
         }
     };
 }
@@ -989,7 +997,7 @@ impl Serialize for Value {
             }
             Value::HashMap(m) => {
                 let mut map = serializer.serialize_map(Some(m.len()))?;
-                for (key, value) in m {
+                for (key, value) in m.iter() {
                     map.serialize_entry(&key, &value)?;
                 }
                 map.end()
@@ -1059,7 +1067,7 @@ mod tests {
         let _: Vec<u8> = Value::Blob("hello!".into()).try_into().unwrap();
         let _: Vec<u8> = Value::HLL("hello!".into()).try_into().unwrap();
         let _: bool = Value::Bool(false).try_into().unwrap();
-        let _: HashMap<Value, Value> = Value::HashMap(HashMap::new()).try_into().unwrap();
+        let _: HashMap<Value, Value> = Value::HashMap(Box::new(HashMap::new())).try_into().unwrap();
         let _: BTreeMap<Value, Value> = Value::OrderedMap(BTreeMap::new()).try_into().unwrap();
         let _: Vec<(Value, Value)> = Value::KeyValueList(Vec::new()).try_into().unwrap();
     }
